@@ -6,7 +6,7 @@ const I18N={
   ],
   "میز کار گفتگوهای تو": [
     "Your conversation workspace",
-    "你的对话工作台"
+    "来自伊朗，用心打造 ❤️"
   ],
   "در حال اتصال": [
     "Connecting",

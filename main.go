@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"embed"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -68,12 +69,26 @@ type MessageLink struct {
 	Label string `json:"label"`
 	Href  string `json:"href"`
 }
+type Media struct {
+	Index int    `json:"index"`
+	Name  string `json:"name"`
+}
+type Choice struct {
+	Label    string `json:"label"`
+	Disabled bool   `json:"disabled"`
+}
+type Question struct {
+	Text    string   `json:"text"`
+	Choices []Choice `json:"choices"`
+}
 type Message struct {
 	ID         string        `json:"id"`
 	Self       bool          `json:"self"`
 	Text       string        `json:"text"`
 	Attachment bool          `json:"attachment,omitempty"`
 	Links      []MessageLink `json:"links,omitempty"`
+	Media      []Media       `json:"media,omitempty"`
+	Question   *Question     `json:"question,omitempty"`
 }
 type Chat struct {
 	Path          string    `json:"path"`
@@ -102,9 +117,10 @@ type Adapter interface {
 }
 
 type Real struct {
-	wrapper string
-	locks   map[string]*sync.Mutex
-	lowGate chan struct{}
+	wrapper       string
+	locks         map[string]*sync.Mutex
+	lowGate       chan struct{}
+	richAttempted sync.Map
 }
 
 func newReal(wrapper string) *Real {
@@ -235,7 +251,31 @@ const linkSnapshotJS = `const messageLinks=(root,text,base=0)=>{
  }
  return out;
 };`
-const snapshotJS = `(()=>{if(location.origin!=='https://chatgpt.com'||!location.pathname.startsWith('/dots/'))return {path:location.pathname,messages:[],composer:false};` + linkSnapshotJS + `const c=document.querySelector('[contenteditable=true][aria-label="Message"]');const b=document.querySelector('button[aria-label="Send"]');const rows=[...document.querySelectorAll('article[data-message-id]')].slice(-60);return {path:location.pathname,title:document.title,messages:rows.map(a=>{let ts=[...a.querySelectorAll('.message-text')];let text='',links=[];for(const e of ts){if(text.length>=24000)break;if(text.length||e!==ts[0])text+='\n';const part=(e.innerText||'').slice(0,24000-text.length);links.push(...messageLinks(e,part,text.length));text+=part}return {id:a.getAttribute('data-message-id'),self:a.classList.contains('self'),text,links,attachment:!text.trim()&&!!a.querySelector('.message-bubble')}}),composer:!!c,draft:c?c.innerText:'',sendReady:!!b&&!b.disabled}})()`
+const dotRichJS = `
+const visible=e=>!!e&&e.getClientRects().length>0&&!e.closest('[aria-hidden="true"],[hidden]');
+const messageRows=()=>[...document.querySelectorAll('article[data-message-id]')].slice(-60);
+const imgRows=a=>[...a.querySelectorAll('button.attachment-image-trigger img.attachment-image')].filter(visible);
+const cardInfo=a=>{
+ const cards=[...a.querySelectorAll('[data-dot-request-card="true"]')].filter(visible);
+ if(cards.length!==1)return null;
+ const card=cards[0],group=card.querySelector('[role="group"]');
+ if(!group||!visible(group)||group.parentElement!==card||card.firstElementChild===group)return null;
+ const text=card.firstElementChild.innerText.trim(),buttons=[...group.children];
+ if(!text||text.length>4000||buttons.length<2||buttons.length>12||!buttons.every(b=>b.matches('button[data-option-picker-choice="true"][data-dot-request-action="true"]')&&visible(b)))return null;
+ const choices=buttons.map(b=>({label:(b.querySelector('.message-bubble-label')?.innerText||'').trim(),disabled:b.disabled||b.getAttribute('aria-disabled')==='true'}));
+ if(choices.some(c=>!c.label||c.label.length>500)||new Set(choices.map(c=>c.label)).size!==choices.length)return null;
+ return {text,choices,buttons};
+};`
+const snapshotJS = `(()=>{if(location.origin!=='https://chatgpt.com'||!location.pathname.startsWith('/dots/'))return {path:location.pathname,messages:[],composer:false};` + linkSnapshotJS + dotRichJS + `
+const c=document.querySelector('[contenteditable=true][aria-label="Message"]'),b=document.querySelector('button[aria-label="Send"]');
+return {path:location.pathname,title:document.title,messages:messageRows().map(a=>{
+ let ts=[...a.querySelectorAll('.message-text')].filter(visible),text='',links=[];
+ for(const e of ts){if(text.length>=24000)break;if(text.length||e!==ts[0])text+='\n';const part=(e.innerText||'').slice(0,24000-text.length);links.push(...messageLinks(e,part,text.length));text+=part}
+ const media=imgRows(a).slice(0,20).map((im,index)=>({index,name:(im.alt||'Image').slice(0,300)}));
+ const card=cardInfo(a),question=card?{text:card.text,choices:card.choices}:null;
+ const attachment=!!a.querySelector('.message-bubble,.attachment-image-card,[data-dot-request-card]')&&!text.trim();
+ return {id:a.getAttribute('data-message-id'),self:a.classList.contains('self'),text,links,attachment,media,question};
+}).filter(a=>a.text.trim()||a.attachment||a.media.length||a.question),composer:!!c,draft:c?c.innerText:'',sendReady:!!b&&!b.disabled}})()`
 
 // Read only the exact requested path, and only the visible public transcript.
 const chatSnapshotJS = `const visible=e=>!!e&&e.getClientRects().length>0&&!e.closest('[aria-hidden="true"],[hidden],[data-open="false"]');
@@ -877,6 +917,87 @@ func (r *Real) sendLocked(ctx context.Context, q Request) (Chat, error) {
 	return Chat{}, errors.New("Send was clicked but not confirmed. Check original tab before retrying; do not resend automatically")
 }
 
+type RichRequest struct {
+	Profile   string `json:"profile"`
+	Tab       string `json:"tab"`
+	Path      string `json:"path"`
+	MessageID string `json:"messageID"`
+	Index     int    `json:"index"`
+	Name      string `json:"name,omitempty"`
+	Question  string `json:"question,omitempty"`
+	Label     string `json:"label,omitempty"`
+}
+
+func (q RichRequest) valid() bool {
+	return validRequest(Request{Profile: q.Profile, Tab: q.Tab, Path: q.Path}) && dotPathRE.MatchString(q.Path) && len(q.MessageID) > 0 && len(q.MessageID) <= 512 && q.Index >= 0 && q.Index < 20 && len(q.Name) <= 1200 && len(q.Question) <= 16000 && len(q.Label) <= 2000
+}
+func richJS(q RichRequest, action string) string {
+	raw, _ := json.Marshal(q)
+	code := `(()=>{const q=` + string(raw) + `;if(location.origin!=='https://chatgpt.com'||location.pathname!==q.path)return {status:'changed'};` + dotRichJS + `
+ const rows=messageRows().filter(a=>a.getAttribute('data-message-id')===q.messageID);
+ if(rows.length!==1||!visible(rows[0]))return {status:'changed'};
+ const row=rows[0];`
+	if action == "image" {
+		return code + `
+ const im=imgRows(row)[q.index];
+ if(!im||(im.alt||'Image').slice(0,300)!==q.name||!im.complete||!im.naturalWidth||!im.naturalHeight)return {status:'unavailable'};
+ try{const c=document.createElement('canvas');let scale=Math.min(1,1000/Math.max(im.naturalWidth,im.naturalHeight));for(let n=0;n<6;n++){c.width=Math.max(1,Math.round(im.naturalWidth*scale));c.height=Math.max(1,Math.round(im.naturalHeight*scale));c.getContext('2d').drawImage(im,0,0,c.width,c.height);const data=c.toDataURL('image/jpeg',.78);if(data.length<48000)return {status:'ok',data};scale*=.8;}return {status:'unavailable'};}catch{return {status:'unavailable'}}})()`
+	}
+	return code + `
+ const card=cardInfo(row),choice=card?.choices[q.index],button=card?.buttons[q.index];
+ if(!card||card.text!==q.question||!choice||choice.label!==q.label||choice.disabled||!button)return {status:'changed'};
+ button.click();return {status:'clicked'}})()`
+}
+func (r *Real) Rich(ctx context.Context, q RichRequest, action string) (string, error) {
+	if !q.valid() {
+		return "", errTarget
+	}
+	m := r.locks[q.Profile]
+	m.Lock()
+	defer m.Unlock()
+	key := q.Profile + "|" + q.Path + "|" + q.MessageID
+	if action == "choice" {
+		if _, exists := r.richAttempted.Load(key); exists {
+			return "", errors.New("Choice already attempted; check original conversation before retrying")
+		}
+	}
+	raw, e := r.call(ctx, q.Profile, "evaluate", "--target-id", q.Tab, "--code", richJS(q, action))
+	if e != nil {
+		if action == "choice" {
+			r.richAttempted.Store(key, true)
+		}
+		return "", errors.New("Operation not confirmed; check original conversation before retrying")
+	}
+	var x struct {
+		Status string
+		Data   string
+	}
+	if json.Unmarshal(raw, &x) != nil {
+		if action == "choice" {
+			r.richAttempted.Store(key, true)
+		}
+		return "", errors.New("Operation not confirmed; check original conversation before retrying")
+	}
+	if action == "image" && x.Status == "ok" {
+		if !strings.HasPrefix(x.Data, "data:image/jpeg;base64,") || len(x.Data) > 800000 {
+			return "", errors.New("Image unavailable")
+		}
+		b, e := base64.StdEncoding.DecodeString(strings.TrimPrefix(x.Data, "data:image/jpeg;base64,"))
+		if e != nil || len(b) < 3 || b[0] != 255 || b[1] != 216 || b[2] != 255 {
+			return "", errors.New("Image unavailable")
+		}
+		return x.Data, nil
+	}
+	if action == "choice" && x.Status == "clicked" {
+		r.richAttempted.Store(key, true)
+		return "clicked", nil
+	}
+	return "", errors.New("Original attachment or question changed; no action taken")
+}
+
+type richAdapter interface {
+	Rich(context.Context, RichRequest, string) (string, error)
+}
 type Demo struct {
 	mu    sync.Mutex
 	chats map[string][]Message
@@ -914,7 +1035,7 @@ func (d *Demo) Read(ctx context.Context, q Request) (Chat, error) {
 	defer d.mu.Unlock()
 	m, ok := d.chats[q.Profile+"|"+q.Path]
 	if !ok {
-		m = []Message{{"welcome", false, "سلام! این یک گفتگوی آزمایشی است؛ هیچ پیام واقعی ارسال نمی‌شود.", false, nil}}
+		m = []Message{{ID: "welcome", Text: "سلام! این یک گفتگوی آزمایشی است؛ هیچ پیام واقعی ارسال نمی‌شود."}}
 		d.chats[q.Profile+"|"+q.Path] = m
 	}
 	c := Chat{Path: q.Path, Title: target.Name, Messages: append([]Message(nil), m...), Composer: true}
@@ -932,7 +1053,7 @@ func (d *Demo) Send(ctx context.Context, q Request) (Chat, error) {
 	}
 	d.mu.Lock()
 	d.seq++
-	d.chats[q.Profile+"|"+q.Path] = append(d.chats[q.Profile+"|"+q.Path], Message{fmt.Sprintf("sent%d", d.seq), true, q.Text, false, nil}, Message{fmt.Sprintf("reply%d", d.seq), false, "پیام آزمایشی دریافت شد.", false, nil})
+	d.chats[q.Profile+"|"+q.Path] = append(d.chats[q.Profile+"|"+q.Path], Message{ID: fmt.Sprintf("sent%d", d.seq), Self: true, Text: q.Text}, Message{ID: fmt.Sprintf("reply%d", d.seq), Text: "پیام آزمایشی دریافت شد."})
 	d.mu.Unlock()
 	return d.Read(ctx, q)
 }
@@ -1070,6 +1191,44 @@ func (a App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			c.Draft = ""
 			writeJSON(w, 200, c)
+		case "/api/rich/image", "/api/rich/choice":
+			if r.Method != "POST" {
+				w.WriteHeader(405)
+				return
+			}
+			if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+				w.WriteHeader(415)
+				return
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, 24000)
+			var q RichRequest
+			dec := json.NewDecoder(r.Body)
+			dec.DisallowUnknownFields()
+			var extra any
+			if dec.Decode(&q) != nil || dec.Decode(&extra) != io.EOF || !q.valid() {
+				errJSON(w, 400, errTarget)
+				return
+			}
+			action := strings.TrimPrefix(r.URL.Path, "/api/rich/")
+			if (action == "image" && (q.Name == "" || q.Question != "" || q.Label != "")) || (action == "choice" && (q.Question == "" || q.Label == "" || q.Name != "")) {
+				errJSON(w, 400, errTarget)
+				return
+			}
+			ra, ok := a.Adapter.(richAdapter)
+			if !ok {
+				errJSON(w, 409, errors.New("Rich content unavailable in demo"))
+				return
+			}
+			value, e := ra.Rich(ctx, q, action)
+			if e != nil {
+				errJSON(w, 409, e)
+				return
+			}
+			if action == "image" {
+				writeJSON(w, 200, map[string]string{"data": value})
+			} else {
+				writeJSON(w, 200, map[string]string{"status": value})
+			}
 		case "/api/send":
 			if r.Method != "POST" {
 				w.WriteHeader(405)

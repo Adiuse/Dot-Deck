@@ -48,3 +48,8 @@ html[dir=ltr] .attachment-label{text-align:left}
 html[lang=zh-CN]{font-family:"Noto Sans CJK SC","Microsoft YaHei","PingFang SC",Arial,sans-serif}
 html[lang=en]{font-family:system-ui,-apple-system,"Segoe UI",Arial,sans-serif}
 @media(max-width:700px){.topbar{flex-wrap:wrap}.top-actions{margin-inline-start:auto;flex-wrap:wrap;justify-content:flex-end;max-width:100%}#language{font-size:12px;padding:6px 4px}.primary{white-space:normal}.pane-header{gap:5px}}
+
+.message-gallery{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,115px),1fr));gap:7px;margin-top:8px;max-width:100%}.message-image{padding:4px;background:var(--surface);border:1px solid var(--line);border-radius:8px;min-width:0;cursor:zoom-in;color:var(--text);display:flex;flex-direction:column;align-items:center;gap:4px;overflow:hidden}.message-image img{display:block;width:100%;height:auto;max-height:180px;object-fit:contain;border-radius:4px}.message-image.expanded{grid-column:1/-1;cursor:zoom-out}.message-image.expanded img{max-height:none}.image-name{font-size:.77rem;overflow-wrap:anywhere;max-width:100%}.message-image.unavailable{opacity:.7}.message-question{margin-top:5px;min-width:0}.question-options{display:grid;gap:6px;margin-top:9px}.question-options button{background:var(--surface);border:1px solid var(--line);border-radius:8px;color:var(--text);padding:9px;white-space:normal;overflow-wrap:anywhere;text-align:start;cursor:pointer}.question-options button:not(:disabled):hover{background:var(--accent-dim);border-color:var(--accent)}.question-options button:disabled{opacity:.55;cursor:default}
+
+/* Keep the Chinese signature visible in compact mobile headers. */
+html[lang=zh-CN] .brand p{display:block;white-space:normal}

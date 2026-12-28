@@ -152,7 +152,47 @@ function renderMessageText(el,text,links=[]){
  if(unplaced.length){const list=document.createElement('div');list.className='message-extra-links';const seen=new Set();for(const m of unplaced){const key=JSON.stringify([m.label,m.href]);if(seen.has(key))continue;seen.add(key);list.append(linkNode(m.label,m.href))}el.append(list)}
 }
 
-function render(p,c){if(!panes.includes(p)||c.path!==p.path)return;p.modelBusy=p.lowRAM&&c.busy===true;if(p.lowRAM&&c.title){p.savedName=c.title.slice(0,160);uiValues.delete(p.name);p.name.textContent=(PROFILES[p.profile]||p.profile)+' · '+p.savedName;save()}const signature=JSON.stringify(c.messages||[]);if(signature!==p.last){const atBottom=p.messages.scrollHeight-p.messages.scrollTop-p.messages.clientHeight<110||!p.last;p.last=signature;const frag=document.createDocumentFragment();for(const m of c.messages||[]){const e=document.createElement('div');e.className='message'+(m.self?' self':'');if(m.attachment&&!m.text){e.classList.add('attachment-label');ui(e,'[پیوست؛ در صفحهٔ اصلی گفتگو باز کن]')}else renderMessageText(e,m.text||'',m.links);frag.append(e)}if(!frag.childNodes.length)frag.append(placeholder('گفتگو آماده است','هنوز پیامی در صفحه نمایش داده نشده است.'));p.messages.replaceChildren(frag);if(atBottom)p.messages.scrollTop=p.messages.scrollHeight}showError(p,p.sendError);if(!p.sendError){p.el.classList.add('connected');ui(p.status,p.lowRAM?((c.tabState==='temporary_closed'?'کم‌مصرف · تب موقت بسته شد':c.tabState==='existing_open'?'کم‌مصرف · تب اصلی باز است':'کم‌مصرف · تب موقت باز ماند')+(p.modelBusy?' · در حال پاسخ':'')+(c.pendingRows>0?' · بخشی هنوز در حال بارگذاری':'')+(p.sendWarning?' · ارسال تأیید شد':'')):(p.sendWarning?'ارسال شد؛ قالب‌بندی نمایش پیام متفاوت است':'متصل · به‌روز'))}else{ui(p.status,'وضعیت ارسال را بررسی کن')};p.draft.disabled=!c.composer;p.draft.readOnly=p.sending;p.newline.disabled=p.sending||!c.composer;p.send.disabled=p.sending||p.modelBusy||!c.composer||!p.draft.value.trim()}
+const richAttempted=new Set();
+const richImageObserver=new IntersectionObserver(entries=>{for(const entry of entries){if(entry.isIntersecting){richImageObserver.unobserve(entry.target);entry.target._loadImage?.()}}},{rootMargin:'100px'});
+function richTarget(p,m,index){return {profile:p.profile,tab:p.tab,path:p.path,messageID:m.id,index}}
+function renderRich(p,e,m){
+ if(Array.isArray(m.media)&&m.media.length&&p.path.startsWith('/dots/')){
+  const gallery=document.createElement('div');gallery.className='message-gallery';
+  for(const media of m.media){
+   const tile=document.createElement('button');tile.type='button';tile.className='message-image';
+   const name=document.createElement('span');name.className='image-name';name.textContent=media.name;tile.append(name);
+   const request={...richTarget(p,m,media.index),name:media.name},revision=p.rev;
+   let loading=false,loaded=false;tile._loadImage=async()=>{if(loading||loaded||!tile.isConnected)return;loading=true;try{const data=await api('/api/rich/image',request);
+    if(!tile.isConnected||p.rev!==revision||p.path!==request.path||p.profile!==request.profile||p.tab!==request.tab)return;
+    if(typeof data.data!=='string'||!/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(data.data)||data.data.length>800000)throw Error('Image unavailable');
+    const im=document.createElement('img');im.alt=media.name;im.src=data.data;tile.prepend(im);tile.classList.remove('unavailable');loaded=true;
+   }catch{if(tile.isConnected)tile.classList.add('unavailable')}finally{loading=false}};
+   tile.addEventListener('click',()=>{if(loaded)tile.classList.toggle('expanded');else void tile._loadImage()});
+   gallery.append(tile);requestAnimationFrame(()=>{if(tile.isConnected){richImageObserver.observe(tile);if(e.dataset.recentImage==='true')void tile._loadImage()}})
+  }
+  e.append(gallery)
+ }
+ const card=m.question;
+ if(card&&typeof card.text==='string'&&Array.isArray(card.choices)&&p.path.startsWith('/dots/')){
+  const box=document.createElement('div');box.className='message-question';const title=document.createElement('div');title.className='question-title';renderMessageText(title,card.text,[]);box.append(title);
+  const buttons=document.createElement('div');buttons.className='question-options';box.append(buttons);
+  for(const [index,ch] of card.choices.entries()){
+   const b=document.createElement('button');b.type='button';b.textContent=ch.label;b.dir=lineDirection(ch.label);const key=JSON.stringify([p.profile,p.path,m.id]);b.disabled=!!ch.disabled||richAttempted.has(key);
+   b.addEventListener('click',async ev=>{
+    if(!ev.isTrusted||p.sending||b.disabled||!panes.includes(p)||!e.isConnected)return;
+    const req={...richTarget(p,m,index),question:card.text,label:ch.label};
+    if(!req.tab)return;
+    richAttempted.add(key);p.sending=true;p.rev++;const rev=p.rev;for(const btn of buttons.children)btn.disabled=true;
+    p.send.disabled=true;p.profileEl.disabled=true;p.targetEl.disabled=true;
+    try{const result=await api('/api/rich/choice',req);if(result.status!=='clicked')throw Error('Operation not confirmed; check original conversation before retrying');ui(p.status,'گزینه به گفتگوی اصلی ارسال شد؛ وضعیت را بررسی کن.');}
+    catch(err){p.sendError=err.message;showError(p,p.sendError)}
+    finally{p.sending=false;p.profileEl.disabled=false;p.targetEl.disabled=false;p.send.disabled=!p.draft.value.trim();if(p.rev===rev){p.last='';void poll(p,true)}}
+   });buttons.append(b)
+  }
+  e.append(box)
+ }
+}
+function render(p,c){if(!panes.includes(p)||c.path!==p.path)return;p.modelBusy=p.lowRAM&&c.busy===true;if(p.lowRAM&&c.title){p.savedName=c.title.slice(0,160);uiValues.delete(p.name);p.name.textContent=(PROFILES[p.profile]||p.profile)+' · '+p.savedName;save()}const signature=JSON.stringify(c.messages||[]);if(signature!==p.last){const atBottom=p.messages.scrollHeight-p.messages.scrollTop-p.messages.clientHeight<110||!p.last;p.last=signature;const frag=document.createDocumentFragment();const recentMedia=(c.messages||[]).filter(m=>m.media?.length).slice(-2);for(const m of c.messages||[]){const e=document.createElement('div');if(recentMedia.includes(m))e.dataset.recentImage='true';e.className='message'+(m.self?' self':'');if(m.text)renderMessageText(e,m.text,m.links);renderRich(p,e,m);if(!e.childNodes.length){e.classList.add('attachment-label');ui(e,'[پیوست؛ در صفحهٔ اصلی گفتگو باز کن]')}frag.append(e)}if(!frag.childNodes.length)frag.append(placeholder('گفتگو آماده است','هنوز پیامی در صفحه نمایش داده نشده است.'));p.messages.replaceChildren(frag);if(atBottom)p.messages.scrollTop=p.messages.scrollHeight}showError(p,p.sendError);if(!p.sendError){p.el.classList.add('connected');ui(p.status,p.lowRAM?((c.tabState==='temporary_closed'?'کم‌مصرف · تب موقت بسته شد':c.tabState==='existing_open'?'کم‌مصرف · تب اصلی باز است':'کم‌مصرف · تب موقت باز ماند')+(p.modelBusy?' · در حال پاسخ':'')+(c.pendingRows>0?' · بخشی هنوز در حال بارگذاری':'')+(p.sendWarning?' · ارسال تأیید شد':'')):(p.sendWarning?'ارسال شد؛ قالب‌بندی نمایش پیام متفاوت است':'متصل · به‌روز'))}else{ui(p.status,'وضعیت ارسال را بررسی کن')};p.draft.disabled=!c.composer;p.draft.readOnly=p.sending;p.newline.disabled=p.sending||!c.composer;p.send.disabled=p.sending||p.modelBusy||!c.composer||!p.draft.value.trim()}
 async function poll(p,force=false){
  if(!panes.includes(p)||!hasTarget(p)||p.busy||p.sending||(!force&&(document.hidden||p.minimized||(maxID&&maxID!==p.id))))return;
  if(p.lowRAM&&!force&&(p.interval===0||Date.now()<p.lowDue||lowReads>0))return;

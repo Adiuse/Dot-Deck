@@ -8,3 +8,6 @@ __pycache__/
 .env
 *.log
 *.tar.gz
+
+/node_modules/
+/rich-fixture.json
